@@ -1,5 +1,4 @@
 import java.util.*;
-import java.io.PrintWriter;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 
@@ -13,12 +12,13 @@ import java.time.format.DateTimeFormatter;
 public class UserManager {
     
     // Active users currently connected
-    private final Map<String, PrintWriter> activeUsers = new HashMap<>();
+    private final Map<String, ClientHandler> activeUsers = new HashMap<>();
     
     // User history and statistics
     private final Map<String, UserInfo> userHistory = new HashMap<>();
     
-    // Synchronization lock
+    // Guards both maps. A plain lock (not ConcurrentHashMap) is used because
+    // adding/removing a user updates activeUsers and userHistory together.
     private final Object lock = new Object();
     
     /**
@@ -78,10 +78,10 @@ public class UserManager {
      * Add a user to the server (handles both new and returning users)
      * 
      * @param username The username to add
-     * @param writer The PrintWriter for the user
+     * @param handler The connection handler for the user
      * @return UserConnectionResult indicating the result
      */
-    public UserConnectionResult addUser(String username, PrintWriter writer) {
+    public UserConnectionResult addUser(String username, ClientHandler handler) {
         synchronized (lock) {
             // Check if user is currently active
             if (activeUsers.containsKey(username)) {
@@ -89,7 +89,7 @@ public class UserManager {
             }
             
             // Add to active users
-            activeUsers.put(username, writer);
+            activeUsers.put(username, handler);
             
             UserInfo userInfo;
             boolean isReturningUser = userHistory.containsKey(username);
@@ -115,32 +115,34 @@ public class UserManager {
     }
     
     /**
-     * Remove a user from active connections
-     * 
+     * Remove a user from active connections, but only if the given handler owns
+     * that username. This stops a stale or rejected connection from removing
+     * someone else's live session.
+     *
      * @param username The username to remove
-     * @return true if user was removed, false if not found
+     * @param handler The handler that registered the username
+     * @return true if the user was removed, false otherwise
      */
-    public boolean removeUser(String username) {
+    public boolean removeUser(String username, ClientHandler handler) {
         synchronized (lock) {
-            PrintWriter removed = activeUsers.remove(username);
-            
-            if (removed != null && userHistory.containsKey(username)) {
-                UserInfo userInfo = userHistory.get(username);
+            if (!activeUsers.remove(username, handler)) {
+                return false;
+            }
+            UserInfo userInfo = userHistory.get(username);
+            if (userInfo != null) {
                 userInfo.setLastDisconnection(LocalDateTime.now());
                 userInfo.setCurrentlyActive(false);
-                return true;
             }
-            
-            return removed != null;
+            return true;
         }
     }
     
     /**
      * Get all active users
      * 
-     * @return Map of active users
+     * @return Snapshot of active users, safe to iterate without holding the lock
      */
-    public Map<String, PrintWriter> getActiveUsers() {
+    public Map<String, ClientHandler> getActiveUsers() {
         synchronized (lock) {
             return new HashMap<>(activeUsers);
         }

@@ -1,35 +1,49 @@
 import java.io.*;
 import java.net.*;
+import java.nio.charset.StandardCharsets;
 import java.util.Scanner;
+import java.util.concurrent.atomic.AtomicBoolean;
 
+/**
+ * Terminal chat client.
+ *
+ * Usage: java ChatClient [host] [port]
+ */
 public class ChatClient {
+
+    private static final String DEFAULT_HOST = "localhost";
+    private static final int DEFAULT_PORT = 12345;
+
+    /** Must match ClientHandler.ERROR_PREFIX on the server. */
+    private static final String ERROR_PREFIX = "ERROR: ";
+
+    private final String host;
+    private final int port;
+    private final Scanner scanner = new Scanner(System.in, StandardCharsets.UTF_8.name());
+    private final AtomicBoolean disconnected = new AtomicBoolean(false);
+
     private Socket socket;
     private BufferedReader in;
     private PrintWriter out;
-    private Scanner scanner;
-    private boolean isConnected;
+    private volatile boolean isConnected;
     private String username;
-    
-    // private static final String SERVER_IP = "192.168.56.1";
-    private static final String SERVER_IP = "localhost";
-    private static final int SERVER_PORT = 12345;
-    
-    public ChatClient() {
-        this.scanner = new Scanner(System.in);
-        this.isConnected = false;
+
+    public ChatClient(String host, int port) {
+        this.host = host;
+        this.port = port;
     }
-    
+
     public boolean connect() {
         try {
-            System.out.println("Connecting to " + SERVER_IP + ":" + SERVER_PORT);
-            socket = new Socket(SERVER_IP, SERVER_PORT);
-            in = new BufferedReader(new InputStreamReader(socket.getInputStream()));
-            out = new PrintWriter(socket.getOutputStream(), true);
+            System.out.println("Connecting to " + host + ":" + port);
+            socket = new Socket(host, port);
+            in = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
+            out = new PrintWriter(new OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8), true);
             isConnected = true;
             System.out.println("Connected!\n");
             return true;
         } catch (UnknownHostException e) {
-            System.err.println("Unknown host: " + SERVER_IP);
+            System.err.println("Unknown host: " + host);
             return false;
         } catch (ConnectException e) {
             System.err.println("Connection refused. Check server is running.");
@@ -39,10 +53,10 @@ public class ChatClient {
             return false;
         }
     }
-    
+
     public void start() {
         if (!connect()) return;
-        
+
         try {
             String serverMessage;
             while ((serverMessage = in.readLine()) != null) {
@@ -51,111 +65,119 @@ public class ChatClient {
                     break;
                 }
             }
-            
+            if (serverMessage == null) {
+                System.err.println("Server closed the connection.");
+                return;
+            }
+
             System.out.print("Username: ");
+            if (!scanner.hasNextLine()) {
+                return;
+            }
             username = scanner.nextLine().trim();
-            
+
             if (username.isEmpty()) {
                 System.out.println("Username cannot be empty!");
-                disconnect();
                 return;
             }
-            
+
             out.println(username);
             String response = in.readLine();
-            System.out.println(response);
-            
-            if (response.contains("rejected") || response.contains("Disconnecting")) {
-                disconnect();
+            if (response == null) {
+                System.err.println("Server closed the connection.");
                 return;
             }
-            
-            Thread listenerThread = new Thread(new ServerListener());
+            if (response.startsWith(ERROR_PREFIX)) {
+                System.err.println(response.substring(ERROR_PREFIX.length()));
+                return;
+            }
+            System.out.println(response);
+
+            Thread listenerThread = new Thread(new ServerListener(), "server-listener");
             listenerThread.setDaemon(true);
             listenerThread.start();
-            
+
             System.out.println("\nAll messages are broadcast to everyone. Start chatting!\n");
             handleUserInput();
-            
+
         } catch (IOException e) {
             System.err.println("Chat error: " + e.getMessage());
         } finally {
             disconnect();
         }
     }
-    
+
     private void handleUserInput() {
-        while (isConnected) {
-            try {
-                if (scanner.hasNextLine()) {
-                    // System.out.print("[" + username + "]: ");
-                    String message = scanner.nextLine().trim();
-                    
-                    if (message.isEmpty()) continue;
-                    
-                    out.println(message);
-                    
-                    if (out.checkError()) {
-                        System.err.println("\nConnection lost!");
-                        isConnected = false;
-                        break;
-                    }
-                }
-            } catch (Exception e) {
-                System.err.println("\nInput error: " + e.getMessage());
+        while (isConnected && scanner.hasNextLine()) {
+            String message = scanner.nextLine().trim();
+            if (message.isEmpty()) continue;
+
+            out.println(message);
+            if (out.checkError()) {
+                System.err.println("\nConnection lost!");
                 isConnected = false;
-                break;
             }
         }
     }
-    
+
+    /** Safe to call more than once (main thread, listener and shutdown hook all call it). */
     private void disconnect() {
+        if (!disconnected.compareAndSet(false, true)) {
+            return;
+        }
         isConnected = false;
+        System.out.println("\nDisconnecting...");
         try {
-            System.out.println("\nDisconnecting...");
-            if (out != null) out.close();
-            if (in != null) in.close();
-            if (socket != null && !socket.isClosed()) socket.close();
-            System.out.println("Disconnected!");
+            if (socket != null) socket.close(); // also closes in/out
         } catch (IOException e) {
             System.err.println("Disconnect error: " + e.getMessage());
         }
+        System.out.println("Disconnected!");
     }
-    
+
     private class ServerListener implements Runnable {
         @Override
         public void run() {
             try {
                 String serverMessage;
                 while (isConnected && (serverMessage = in.readLine()) != null) {
-                    System.out.println(serverMessage);
-                    if (serverMessage.contains("Server is shutting down")) {
-                        isConnected = false;
-                        break;
+                    if (serverMessage.startsWith(ERROR_PREFIX)) {
+                        System.err.println(serverMessage.substring(ERROR_PREFIX.length()));
+                    } else {
+                        System.out.println(serverMessage);
                     }
                 }
                 if (isConnected) {
-                    System.out.println("\nServer closed unexpectedly!");
-                    isConnected = false;
-                }
-            } catch (SocketException e) {
-                if (isConnected) {
-                    System.err.println("\nConnection lost!");
-                    isConnected = false;
+                    System.out.println("\nConnection closed by server.");
                 }
             } catch (IOException e) {
                 if (isConnected) {
-                    System.err.println("\nReceive error: " + e.getMessage());
-                    isConnected = false;
+                    System.err.println("\nConnection lost: " + e.getMessage());
                 }
+            }
+            // The main thread is blocked reading stdin and won't notice the
+            // server is gone, so exit here instead of leaving the client hung.
+            if (isConnected) {
+                disconnect();
+                System.exit(0);
             }
         }
     }
-    
+
     public static void main(String[] args) {
+        String host = args.length > 0 ? args[0] : DEFAULT_HOST;
+        int port = DEFAULT_PORT;
+        if (args.length > 1) {
+            try {
+                port = Integer.parseInt(args[1]);
+            } catch (NumberFormatException e) {
+                System.err.println("Invalid port '" + args[1] + "'. Using " + DEFAULT_PORT);
+            }
+        }
+
         System.out.println("\nCHAT CLIENT\n");
-        ChatClient client = new ChatClient();
-        Runtime.getRuntime().addShutdownHook(new Thread(() -> client.disconnect()));
+        ChatClient client = new ChatClient(host, port);
+        Runtime.getRuntime().addShutdownHook(new Thread(client::disconnect));
         client.start();
     }
 }

@@ -10,7 +10,7 @@ This chat server can handle **multiple client connections simultaneously** using
 
 - **Core Java Networking**: ServerSocket, Socket, I/O streams
 - **Multithreading**: Thread creation, Runnable interface, thread lifecycle
-- **Synchronization**: synchronized blocks, thread-safe collections (ConcurrentHashMap)
+- **Synchronization**: synchronized blocks, atomics, bounded blocking queues
 - **Socket Programming**: Client-server communication, connection management
 - **Clean Architecture**: Separation of concerns, OOP design patterns
 
@@ -46,8 +46,10 @@ The project is organized into server and client folders:
 ## ✨ Features
 
 ### 🌐 Server Features
-- ✅ **Concurrent client handling** with dedicated threads
+- ✅ **Concurrent client handling** with a reader and a writer thread per client
 - ✅ **Thread-safe client management** using synchronized blocks
+- ✅ **Non-blocking broadcast** through bounded per-client outboxes; slow clients are dropped instead of stalling the room
+- ✅ **Input limits**: username validation, 4,096-character line limit and a 60-second login timeout
 - ✅ **Broadcast messaging** to all connected users
 - ✅ **User re-entry support** - existing users can reconnect seamlessly
 - ✅ **Connection history tracking** with personalized welcome messages
@@ -62,11 +64,15 @@ All messages are **broadcast to everyone**. Simply type your message and press E
 - System notifications for user join/leave events
 - Simple and straightforward chat experience
 
-### 🔒 Thread Safety
-- **Synchronized blocks** for critical operations
-- **Thread-safe user management** via UserManager
-- **Atomic operations** for client add/remove
-- **Safe message broadcasting** without race conditions
+### 🔒 Thread safety
+- **One lock in UserManager** guards active users and user history, since add/remove updates both together
+- **Owner-checked removal**: a connection can only unregister the username it registered, so a rejected duplicate login can't kick out the real user
+- **Broadcast never does socket I/O under a lock**: messages are enqueued into each client's bounded outbox (non-blocking), and a dedicated writer thread per client does the writes
+- **Ordered delivery**: a short lock around enqueueing gives every client the same broadcast order
+- **Atomics and volatile flags** for counters, shutdown state and idempotent close/stop
+
+### 📡 Protocol
+Plain text, one message per line (UTF-8). The server sends lines starting with `ERROR: ` when it rejects a login or input, then closes the connection.
 
 ### 🔄 User Re-entry Support
 - **Seamless Reconnection**: Users can disconnect and reconnect with the same username
@@ -77,7 +83,7 @@ All messages are **broadcast to everyone**. Simply type your message and press E
 ## 🚀 Quick Start
 
 ### Prerequisites
-- Java JDK 8 or higher
+- Java JDK 11 or higher
 - Command line interface (Terminal, PowerShell, CMD)
 
 ### 1. Compile the Project
@@ -132,7 +138,10 @@ java ChatClient
 # Follow the prompts to enter your username and start chatting
 ```
 
-**Note:** Update the `SERVER_IP` constant in ChatClient.java to match your server's IP address (default is 192.168.56.1).
+To connect to another host or port, pass them as arguments:
+```bash
+java ChatClient 192.168.1.20 12345
+```
 
 #### Alternative: Using Telnet (Windows)
 ```bash
@@ -243,17 +252,9 @@ java ChatServer 9999
 ```
 
 **Client:**
-
-Edit `ChatClient.java` and change the `SERVER_PORT` constant:
-```java
-private static final int SERVER_PORT = 9999;
-```
-
-Then recompile and run:
 ```bash
 cd client
-javac ChatClient.java
-java ChatClient
+java ChatClient localhost 9999
 ```
 
 ### Server Monitoring
@@ -284,10 +285,11 @@ System.setProperty("java.util.logging.ConsoleHandler.level", "ALL");
 
 ## 🔒 Security Considerations
 
-- **Input Validation**: All user inputs are sanitized
-- **Resource Management**: Proper cleanup of sockets and streams
-- **Thread Safety**: No race conditions or deadlocks
-- **Graceful Shutdown**: Clean disconnection handling
+- **Input validation**: usernames must be 1–32 letters, digits, `_`, `.` or `-`; `Server` is reserved
+- **Resource limits**: lines over 4,096 characters, logins idle for 60 seconds and clients that fall 1,000 messages behind are disconnected
+- **Resource management**: sockets are closed exactly once, after queued messages are flushed
+- **Graceful shutdown**: clients get a goodbye message, and `stop()` is safe to call more than once
+- **Not yet covered**: there's no authentication or encryption (TLS), so don't use it on untrusted networks
 
 ## 🎓 Learning Outcomes
 

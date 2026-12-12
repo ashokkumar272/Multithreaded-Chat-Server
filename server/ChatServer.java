@@ -1,128 +1,145 @@
 import java.io.*;
 import java.net.*;
 import java.util.*;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * ChatServer is the main server class that manages multiple client connections
- * concurrently using threads. It provides thread-safe operations for client
- * management and message broadcasting.
- * 
+ * ChatServer accepts client connections and runs each one on its own threads.
+ *
  * Key features:
- * - Concurrent client handling using threads
- * - Thread-safe client management with synchronized blocks
- * - Message broadcasting to all connected clients
- * - Enhanced user management with re-entry support
- * 
+ * - One reader thread and one writer thread per client
+ * - Non-blocking broadcast: each client has a bounded outbox, so a slow
+ *   client is disconnected instead of stalling everyone else
+ * - Thread-safe user management with re-entry support
+ * - Idempotent, graceful shutdown
+ *
  * @author Ashok Kumar
- * @version 1.0
+ * @version 1.1
  */
 public class ChatServer {
-    
-    // Enhanced user manager for handling connections and history
+
+    private static final long SHUTDOWN_FLUSH_TIMEOUT_MS = 1_000;
+
     private final UserManager userManager = new UserManager();
-    
-    // Synchronization object for critical operations
-    private static final Object lock = new Object();
-    
-    private ServerSocket serverSocket;
-    private boolean isRunning;
-    private int port;
-    
-    // Statistics
-    private int totalConnections = 0;
-    
+
+    // Held only while enqueueing a broadcast (never while doing socket I/O),
+    // so every client sees broadcasts in the same order.
+    private final Object broadcastLock = new Object();
+
+    private final int port;
+    private final AtomicInteger totalConnections = new AtomicInteger();
+    private final AtomicBoolean stopped = new AtomicBoolean(false);
+
+    private volatile ServerSocket serverSocket;
+    private volatile boolean isRunning;
+
     /**
-     * Constructor for ChatServer
-     * 
      * @param port The port number to listen on
      */
     public ChatServer(int port) {
         this.port = port;
-        this.isRunning = false;
     }
-    
+
     /**
-     * Start the chat server
+     * Start the chat server. Blocks until the server is stopped.
      */
     public void start() {
         try {
             serverSocket = new ServerSocket(port);
             isRunning = true;
-            
+
             System.out.println("=".repeat(50));
             System.out.println("Chat Server Started Successfully!");
             System.out.println("Listening on port: " + port);
             System.out.println("=".repeat(50));
-            
-            // Main server loop - accept client connections
+
             while (isRunning) {
+                Socket clientSocket;
                 try {
-                    Socket clientSocket = serverSocket.accept();
-                    totalConnections++;
-                    
-                    String clientAddress = clientSocket.getInetAddress().getHostAddress();
-                    System.out.println("New connection #" + totalConnections + " from " + clientAddress + ":" + clientSocket.getPort());
-                    
-                    // Create and start new thread for each client
-                    ClientHandler clientHandler = new ClientHandler(clientSocket, this);
-                    Thread clientThread = new Thread(clientHandler);
-                    clientThread.setName("Client-" + totalConnections);
-                    clientThread.start();
-                    
+                    clientSocket = serverSocket.accept();
                 } catch (IOException e) {
                     if (isRunning) {
                         System.err.println("Error accepting client connection: " + e.getMessage());
                     }
+                    continue;
+                }
+
+                int connectionNumber = totalConnections.incrementAndGet();
+                System.out.println("New connection #" + connectionNumber + " from "
+                    + clientSocket.getInetAddress().getHostAddress() + ":" + clientSocket.getPort());
+
+                try {
+                    ClientHandler clientHandler = new ClientHandler(clientSocket, this);
+                    Thread clientThread = new Thread(clientHandler, "Client-" + connectionNumber);
+                    clientThread.start();
+                } catch (IOException e) {
+                    System.err.println("Could not set up connection #" + connectionNumber + ": " + e.getMessage());
+                    try {
+                        clientSocket.close();
+                    } catch (IOException ignored) {
+                        // Already failing; nothing more to do
+                    }
                 }
             }
-            
+
         } catch (IOException e) {
             System.err.println("Failed to start server on port " + port + ": " + e.getMessage());
         } finally {
             stop();
         }
     }
-    
+
     /**
-     * Stop the chat server
+     * Stop the chat server. Safe to call more than once and from any thread
+     * (it runs from both the shutdown hook and the end of {@link #start()}).
      */
     public void stop() {
+        if (!stopped.compareAndSet(false, true)) {
+            return;
+        }
         isRunning = false;
-        
+
         try {
-            // Notify all clients about server shutdown
-            synchronized (lock) {
-                Message shutdownMsg = new Message(Message.MessageType.SYSTEM, "Server", 
-                    "Server is shutting down. Goodbye!");
-                Map<String, PrintWriter> activeUsers = userManager.getActiveUsers();
-                for (PrintWriter writer : activeUsers.values()) {
-                    writer.println(shutdownMsg.toString());
-                }
-            }
-            
             if (serverSocket != null && !serverSocket.isClosed()) {
                 serverSocket.close();
             }
-            
-            System.out.println("\n" + "=".repeat(50));
-            System.out.println("Chat Server Stopped");
-            System.out.println("Total connections served: " + totalConnections);
-            System.out.println("=".repeat(50));
-            
         } catch (IOException e) {
-            System.err.println("Error stopping server: " + e.getMessage());
+            System.err.println("Error closing server socket: " + e.getMessage());
         }
+
+        String shutdownMsg = new Message(Message.MessageType.SYSTEM, "Server",
+            "Server is shutting down. Goodbye!").toString();
+        Collection<ClientHandler> clients = userManager.getActiveUsers().values();
+        for (ClientHandler client : clients) {
+            client.sendAndClose(shutdownMsg);
+        }
+
+        // Give writers a moment to flush the goodbye message before the JVM exits
+        long deadline = System.currentTimeMillis() + SHUTDOWN_FLUSH_TIMEOUT_MS;
+        for (ClientHandler client : clients) {
+            long remaining = deadline - System.currentTimeMillis();
+            if (remaining <= 0) {
+                break;
+            }
+            client.awaitWriter(remaining);
+        }
+
+        System.out.println("\n" + "=".repeat(50));
+        System.out.println("Chat Server Stopped");
+        System.out.println("Total connections served: " + totalConnections.get());
+        System.out.println("=".repeat(50));
     }
-    
+
     /**
-     * Add a new client to the server (thread-safe)
-     * 
+     * Register a client under a username (thread-safe).
+     *
      * @param username The client's username
-     * @param writer The client's PrintWriter for sending messages
+     * @param handler The client's connection handler
      * @return UserManager.UserConnectionResult with connection details
      */
-    public UserManager.UserConnectionResult addClient(String username, PrintWriter writer) {
-        UserManager.UserConnectionResult result = userManager.addUser(username, writer);
+    public UserManager.UserConnectionResult addClient(String username, ClientHandler handler) {
+        UserManager.UserConnectionResult result = userManager.addUser(username, handler);
         if (result.isSuccess()) {
             System.out.println("User '" + username + "' connected. Active users: " + userManager.getActiveUserCount());
         } else {
@@ -130,115 +147,98 @@ public class ChatServer {
         }
         return result;
     }
-    
+
     /**
-     * Remove a client from the server (thread-safe)
-     * 
+     * Unregister a client (thread-safe). Only removes the user if the given
+     * handler is the one that registered it.
+     *
      * @param username The username to remove
+     * @param handler The handler that owns the username
+     * @return true if the user was removed
      */
-    public void removeClient(String username) {
-        if (userManager.removeUser(username)) {
+    public boolean removeClient(String username, ClientHandler handler) {
+        boolean removed = userManager.removeUser(username, handler);
+        if (removed) {
             System.out.println("User '" + username + "' disconnected. Active users: " + userManager.getActiveUserCount());
         }
+        return removed;
     }
-    
+
     /**
      * Check if a username is already taken (thread-safe)
-     * 
+     *
      * @param username The username to check
      * @return true if taken, false otherwise
      */
     public boolean isUsernameTaken(String username) {
         return userManager.isUserActive(username);
     }
-    
+
     /**
-     * Broadcast a message to all connected clients (thread-safe)
-     * 
+     * Broadcast a message to all connected clients (thread-safe, non-blocking).
+     * Broadcast messages skip the sender; system messages go to everyone.
+     *
      * @param message The message to broadcast
      */
     public void broadcastMessage(Message message) {
-        synchronized (lock) {
-            String formattedMessage = message.toString();
-            
-            // Create a list to avoid ConcurrentModificationException
-            List<String> disconnectedClients = new ArrayList<>();
-            
-            Map<String, PrintWriter> activeUsers = userManager.getActiveUsers();
-            for (Map.Entry<String, PrintWriter> entry : activeUsers.entrySet()) {
-                String username = entry.getKey();
-                PrintWriter writer = entry.getValue();
-                
-                // Skip sending message back to sender (except for system messages)
-                if (message.getType() != Message.MessageType.SYSTEM && 
-                    username.equals(message.getSender())) {
+        String formattedMessage = message.toString();
+        boolean skipSender = message.getType() != Message.MessageType.SYSTEM;
+
+        synchronized (broadcastLock) {
+            for (Map.Entry<String, ClientHandler> entry : userManager.getActiveUsers().entrySet()) {
+                if (skipSender && entry.getKey().equals(message.getSender())) {
                     continue;
                 }
-                
-                try {
-                    writer.println(formattedMessage);
-                    
-                    // Check if writer encountered an error
-                    if (writer.checkError()) {
-                        disconnectedClients.add(username);
-                    }
-                } catch (Exception e) {
-                    disconnectedClients.add(username);
-                }
-            }
-            
-            // Remove disconnected clients
-            for (String username : disconnectedClients) {
-                userManager.removeUser(username);
-                System.out.println("Removed disconnected user: " + username);
+                // send() only enqueues. A client whose outbox is full is
+                // disconnected by send(), and its reader thread unregisters it.
+                entry.getValue().send(formattedMessage);
             }
         }
-        
-        // Log broadcast messages (not private or system messages)
+
         if (message.getType() == Message.MessageType.BROADCAST) {
             System.out.println(message.getSender() + ": " + message.getContent());
         }
     }
-    
 
-    
     /**
-     * Get a comma-separated list of connected users (thread-safe)
-     * 
-     * @return String containing all connected usernames
+     * @return Comma-separated list of connected usernames
      */
     public String getConnectedUsers() {
         return userManager.getConnectedUsersList();
     }
-    
+
     /**
-     * Get the number of connected clients (thread-safe)
-     * 
-     * @return Number of active connections
+     * @return Number of active users
      */
     public int getActiveConnections() {
         return userManager.getActiveUserCount();
     }
-    
+
     /**
-     * Get user information
-     * 
-     * @param username The username to lookup
+     * @param username The username to look up
      * @return UserInfo if found, null otherwise
      */
     public UserManager.UserInfo getUserInfo(String username) {
         return userManager.getUserInfo(username);
     }
-    
+
     /**
-     * Main method - entry point of the application
-     * 
-     * @param args Command line arguments (optional port number)
+     * Print server statistics
+     */
+    public void printStats() {
+        System.out.println(userManager.getServerStats());
+        System.out.println("Total connections: " + totalConnections.get());
+        System.out.println("Server port: " + port);
+    }
+
+    /**
+     * Entry point.
+     *
+     * @param args Optional port number
      */
     public static void main(String[] args) {
-        int port = 12345; // Default port
-        
-        // Parse command line arguments
+        int port = 12345;
+
         if (args.length > 0) {
             try {
                 port = Integer.parseInt(args[0]);
@@ -250,25 +250,14 @@ public class ChatServer {
                 System.err.println("Invalid port format. Using default port 12345");
             }
         }
-        
+
         ChatServer server = new ChatServer(port);
-        
-        // Setup shutdown hook for graceful server shutdown
+
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-            System.out.println("\n Shutdown signal received. Stopping server...");
+            System.out.println("\nShutdown signal received. Stopping server...");
             server.stop();
         }));
-        
-        // Start the server
+
         server.start();
-    }
-    
-    /**
-     * Print server statistics
-     */
-    public void printStats() {
-        System.out.println(userManager.getServerStats());
-        System.out.println("Total connections: " + totalConnections);
-        System.out.println("Server port: " + port);
     }
 }
