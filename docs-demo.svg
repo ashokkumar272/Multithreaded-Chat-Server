@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 300" role="img" aria-labelledby="title">
+<title id="title">Loopback test transcript with Alice and Bob reconnecting</title>
+<rect width="840" height="300" rx="14" fill="#0d192a"/>
+<g font-family="Consolas,monospace" font-size="18" fill="#adc3dd">
+<text x="30" y="40" fill="#68e7c2">TCP / localhost</text>
+<text x="805" y="40" text-anchor="end" fill="#68e7c2">python smoke.py</text>
+<path d="M30 59H810M30 229H810" stroke="#32435a"/>
+<text x="30" y="88">[SYSTEM] Bob has joined the chat for the first time!</text>
+<text x="30" y="120" fill="#f6f9ff">Alice: Can you see this?</text>
+<text x="30" y="152" fill="#f6f9ff">Bob: Yes, loud and clear.</text>
+<text x="30" y="184">[SYSTEM] Bob has left the chat</text>
+<text x="30" y="216">[SYSTEM] Bob has returned to the chat (connection #2)</text>
+<text x="30" y="268" fill="#68e7c2">PASS  ·  20 senders + 1 observer  ·  400 ordered deliveries</text>
+</g></svg>
