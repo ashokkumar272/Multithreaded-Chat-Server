@@ -4,6 +4,8 @@ A Java TCP chat room with a command-line client. Each connection has a reader an
 
 ![Excerpt from the loopback test showing a conversation and reconnect](docs-demo.svg)
 
+[Run the chat](#try-it-in-three-terminals) · [Inspect the 400-delivery check](smoke.py) · [Trace a broadcast](#how-a-line-reaches-the-room)
+
 ## Try it in three terminals
 
 Use a JDK with javac and java on PATH. Tested with JDK 22 on Windows. From the repository root, run these commands in terminal 1.
